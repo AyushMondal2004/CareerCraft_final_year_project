@@ -1,0 +1,10 @@
+# Create .gitignore with standard Python & Docker exclusions
+@"
+venv/
+__pycache__/
+*.pyc
+.env
+.DS_Store
+.vscode/
+docker_data/
+"@ | Out-File -Encoding API -FilePath .gitignore
