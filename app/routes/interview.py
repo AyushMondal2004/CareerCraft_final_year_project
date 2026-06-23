@@ -1,37 +1,166 @@
 from fastapi import APIRouter, HTTPException, Depends, status
 from bson import ObjectId
 from datetime import datetime, timezone
-from typing import List, Any, Dict
+from typing import List, Any, Dict, Optional
 import logging
+import re
 
 from app.db.mongo import get_database
 from app.routes.auth import get_current_user
 from app.services.llm_client import llm_client
-from app.models.interview import InterviewStartRequest, InterviewAnswerRequest, Question
+from app.models.interview import InterviewStartRequest, InterviewAnswerRequest, InterviewEndRequest
 
-# Remove prefix if main.py handles it, or keep it if you prefer strict modularity.
-# Based on previous steps, main.py adds prefix="/interview", so we remove it here.
 router = APIRouter(tags=["Mock Interview"])
 logger = logging.getLogger("careercraft.interview")
 
-# Expanded Fallback Bank (10 Questions)
-_LOCAL_QUESTION_BANK = [
-    {"id": 0, "topic": "Behavioral", "text": "Tell me about a time you faced a complex technical challenge and how you resolved it."},
-    {"id": 1, "topic": "Python", "text": "Explain the difference between a list and a tuple in Python, and when you would use each."},
-    {"id": 2, "topic": "Database", "text": "Compare SQL vs NoSQL databases. Which would you choose for a social media app and why?"},
-    {"id": 3, "topic": "System Design", "text": "How would you design a scalable API that handles 10,000 requests per second?"},
-    {"id": 4, "topic": "Behavioral", "text": "Why do you want to join our company specifically?"},
-    {"id": 5, "topic": "Git/Version Control", "text": "Explain the difference between 'git merge' and 'git rebase'. When is rebase dangerous?"},
-    {"id": 6, "topic": "API Design", "text": "What are the key principles of RESTful API design?"},
-    {"id": 7, "topic": "Testing", "text": "How do you approach writing unit tests? Do you prefer TDD?"},
-    {"id": 8, "topic": "Deployment", "text": "Describe a CI/CD pipeline you have worked with. What tools did you use?"},
-    {"id": 9, "topic": "Conflict Resolution", "text": "Describe a situation where you disagreed with a team member. How did you handle it?"}
-]
 
 def _get_user_id(current_user: dict):
     if not current_user:
         return None
     return str(current_user.get("id") or current_user.get("_id") or current_user.get("user_id"))
+
+
+def _parse_rating(raw_rating) -> int:
+    """Robustly parse a rating value from LLM output into an int 1-10."""
+    if isinstance(raw_rating, int):
+        return max(1, min(10, raw_rating))
+    if isinstance(raw_rating, float):
+        return max(1, min(10, int(round(raw_rating))))
+    if isinstance(raw_rating, str):
+        match = re.search(r"(\d+(?:\.\d+)?)", str(raw_rating))
+        if match:
+            val = float(match.group(1))
+            return max(1, min(10, int(round(val))))
+    return 5
+
+
+def _build_qa_history_text(answers: list) -> str:
+    """Format previous Q&A pairs into text for the LLM prompt."""
+    if not answers:
+        return "No questions asked yet."
+    lines = []
+    for i, a in enumerate(answers):
+        lines.append(f"Q{i+1} [{a.get('question_topic', 'General')}]: {a['question']}")
+        lines.append(f"A{i+1}: {a['user_answer']}")
+        rating = a.get("ai_feedback", {}).get("rating", "?")
+        lines.append(f"Rating: {rating}/10")
+        lines.append("")
+    return "\n".join(lines)
+
+
+async def _generate_question(
+    interview_type: str,
+    job_ctx: dict,
+    skills_str: str,
+    experience_summary: str,
+    previous_qa: list,
+    question_number: int,
+    difficulty: str = "medium",
+) -> dict:
+    """Generate a single adaptive interview question based on context and history."""
+
+    qa_history = _build_qa_history_text(previous_qa)
+    role_title = job_ctx.get("title", "the role")
+    company = job_ctx.get("company", "the company")
+    location = job_ctx.get("location", "Not specified")
+    required_skills = job_ctx.get("required_skills", "")
+
+    if interview_type == "technical":
+        prompt = f"""
+You are a senior technical interviewer conducting a live interview for a {role_title} position at {company}.
+
+Difficulty standard requested: {difficulty.upper()}
+Guidelines for this difficulty:
+- EASY: Ask foundational conceptual questions, simple definitions, or basic usage of standard tools (e.g. explain a concept, basic syntax, simple coding logic). Avoid system design or complex edge cases.
+- MEDIUM: Standard technical questions, practical scenario-based questions, moderate complexity.
+- HARD: Deep technical concepts, advanced system design, database tuning, scaling questions, debugging complex edge cases, and strict constraints.
+
+Candidate Skills: {skills_str}
+Candidate Experience: {experience_summary}
+Key Skills Required by JD: {required_skills}
+
+Previous questions and answers in this session:
+{qa_history}
+
+Generate the NEXT single technical interview question. This is question #{question_number}.
+
+RULES:
+- Be ADAPTIVE: If the candidate answered the previous question well, go deeper or move to a harder topic. If they struggled, try a different skill area.
+- Do NOT repeat any question already asked above.
+- Ask scenario-based, practical questions — NOT textbook definitions.
+- Reference the candidate's actual skills/experience when possible.
+- Cover different skills across questions — don't keep asking about the same topic.
+- Topics can include: coding concepts, system design, debugging, architecture, specific tools/frameworks from the JD.
+
+Return STRICT JSON:
+{{ "topic": "<skill or topic name>", "text": "<the interview question>" }}
+"""
+    else:  # HR
+        prompt = f"""
+You are an experienced HR interviewer conducting a live interview for a {role_title} position at {company}.
+Job Location: {location}
+
+Difficulty standard requested: {difficulty.upper()}
+Guidelines for this difficulty:
+- EASY: Ask friendly, introductory, behavioral questions. Straightforward motivations (e.g. "tell me about yourself", "why do you want this role?").
+- MEDIUM: Standard behavioral questions, situational readiness, typical HR fit scenarios.
+- HARD: Deep situational analysis, tough behavioral questions (e.g., handling severe workspace conflicts, ethical dilemmas, failure analysis, negotiating complex expectations under pressure).
+
+Candidate Skills: {skills_str}
+
+Previous questions and answers in this session:
+{qa_history}
+
+Generate the NEXT single HR / personal fit question. This is question #{question_number}.
+
+RULES:
+- Be ADAPTIVE: Follow up on interesting points from previous answers. If they mentioned something worth exploring, dig deeper.
+- Do NOT repeat any question already asked above.
+- Cover a variety of HR topics across the interview:
+  * Motivation: "Why this company?", "Why this role?", "What excites you about this opportunity?"
+  * Location & logistics: "Where are you currently based?", "Are you open to relocating to {location}?", "Can you work in {location} timezone?"
+  * Career goals: "Where do you see yourself in 3-5 years?", "What are your long-term career aspirations?"
+  * Culture fit: "Describe your ideal work environment", "How do you handle tight deadlines?"
+  * Practical: "What is your notice period?", "When can you start?", "What are your salary expectations?"
+  * Behavioral: "Tell me about a conflict with a coworker", "Describe a time you showed leadership"
+- Make questions feel natural and conversational, not like a checklist.
+
+Return STRICT JSON:
+{{ "topic": "<HR topic category>", "text": "<the interview question>" }}
+"""
+
+    try:
+        result = await llm_client.generate_json(
+            prompt,
+            system_role="You are a professional interviewer. Generate exactly one question. Output valid JSON only.",
+            max_tokens=300,
+            temperature=0.7  # slight randomness for variety
+        )
+
+        topic = str(result.get("topic", "General"))[:50]
+        text = str(result.get("text", ""))[:800]
+
+        if not text:
+            raise ValueError("Empty question text from LLM")
+
+        return {"id": question_number - 1, "topic": topic, "text": text}
+
+    except Exception as e:
+        logger.error("Failed to generate question: %s", e)
+        # Fallback questions
+        if interview_type == "technical":
+            return {
+                "id": question_number - 1,
+                "topic": "General",
+                "text": f"Tell me about a challenging technical problem you solved recently and walk me through your approach."
+            }
+        else:
+            return {
+                "id": question_number - 1,
+                "topic": "HR - Motivation",
+                "text": f"What specifically interests you about the {role_title} role at {company}?"
+            }
+
 
 @router.post("/start")
 async def start_interview(
@@ -39,7 +168,11 @@ async def start_interview(
     current_user: dict = Depends(get_current_user),
     db = Depends(get_database)
 ):
-    # Validate IDs
+    """Start a new interview session. Generates the first question in real-time."""
+
+    if request.interview_type not in ("technical", "hr"):
+        raise HTTPException(status_code=400, detail="interview_type must be 'technical' or 'hr'")
+
     if not ObjectId.is_valid(request.resume_id) or not ObjectId.is_valid(request.job_id):
         raise HTTPException(status_code=400, detail="Invalid resume_id or job_id")
 
@@ -53,87 +186,59 @@ async def start_interview(
     # Prepare context
     parsed = resume.get("parsed_data", {})
     skills = parsed.get("skills", [])
-    # Grab experience to make questions context-aware
     experience_summary = ""
     if "sections" in parsed:
-        # Try to grab a snippet of experience to personalize questions
         exp = parsed["sections"].get("experience") or parsed["sections"].get("work experience") or ""
         experience_summary = exp[:500]
 
     skills_str = ", ".join(skills)[:800]
     job_title = job.get("title", "the role")
     company_name = job.get("company", "the company")
-    job_desc = (job.get("description") or "")[:1200] # Increased context for better questions
+    job_location = job.get("location", "Not specified")
+    job_skills = ", ".join(job.get("required_skills", []))[:500]
 
-    # --- ADVANCED PROMPT FOR DYNAMIC QUESTIONS ---
-    prompt = f"""
-    Generate exactly 10 interview questions for a {job_title} role at {company_name}.
-    
-    Candidate Skills: {skills_str}
-    Candidate Experience Snippet: {experience_summary}
-    Job Description: {job_desc}
+    job_ctx = {
+        "title": job_title,
+        "company": company_name,
+        "location": job_location,
+        "required_skills": job_skills,
+    }
 
-    REQUIREMENTS:
-    1.  **7 Technical Questions**: These must be DYNAMIC and SCENARIO-BASED. 
-        - Do not ask generic questions like "What is Python?".
-        - Look at the Job Description. If it mentions "High Traffic", ask about scaling.
-        - Look at the Candidate's Resume. If they used AWS, ask how they deployed their specific project.
-        - Example: "I see you used FastAPI in your internship. How did you handle async database connections?"
-    
-    2.  **3 Behavioral Questions**: Focus on culture fit based on the Job Description (e.g., "Fast-paced", "Team player").
-    3.  **Questions shouldbe randomized placing**
-    Output format: STRICT JSON object with a 'questions' array.
-    {{
-      "questions": [
-        {{ "id": 0, "topic": "Topic Name", "text": "Question text..." }},
-        ...
-      ]
-    }}
-    """
-
-    # Increased max_tokens to 1500 because 10 questions take more space
-    data = await llm_client.generate_json(prompt, system_role="You are a senior technical interviewer.", max_tokens=1500)
-
-    # Basic validation
-    questions_raw = []
-    if isinstance(data, dict) and isinstance(data.get("questions"), list):
-        for i, q in enumerate(data["questions"]):
-            try:
-                # Re-assign ID just to be safe and sequential
-                topic = str(q.get("topic"))[:50]
-                text = str(q.get("text"))[:800]
-                questions_raw.append({"id": i, "topic": topic, "text": text})
-            except Exception:
-                continue
-    else:
-        logger.warning("LLM did not return valid questions JSON; falling back to local bank.")
-        questions_raw = _LOCAL_QUESTION_BANK
-
-    # Ensure we have exactly 10 questions (pad or trim)
-    if len(questions_raw) < 10:
-        needed = 10 - len(questions_raw)
-        # Append from fallback bank, adjusting IDs
-        for i in range(needed):
-            fallback_q = _LOCAL_QUESTION_BANK[i % len(_LOCAL_QUESTION_BANK)].copy()
-            fallback_q["id"] = len(questions_raw) 
-            questions_raw.append(fallback_q)
-    else:
-        questions_raw = questions_raw[:10]
+    # Generate the first question
+    first_question = await _generate_question(
+        interview_type=request.interview_type,
+        job_ctx=job_ctx,
+        skills_str=skills_str,
+        experience_summary=experience_summary,
+        previous_qa=[],
+        question_number=1,
+        difficulty=request.difficulty,
+    )
 
     # Save interview session
     interview_doc = {
         "user_id": user_id,
         "resume_id": ObjectId(request.resume_id),
         "job_id": ObjectId(request.job_id),
-        "questions": questions_raw,
-        "answers": [], 
-        "created_at": datetime.now(timezone.utc)
+        "interview_type": request.interview_type,
+        "difficulty": request.difficulty,
+        "job_context": job_ctx,
+        "candidate_context": {
+            "skills": skills_str,
+            "experience_summary": experience_summary,
+        },
+        "current_question": first_question,
+        "answers": [],
+        "status": "active",
+        "created_at": datetime.now(timezone.utc),
     }
     res = await db["interviews"].insert_one(interview_doc)
 
     return {
         "interview_id": str(res.inserted_id),
-        "questions": questions_raw
+        "interview_type": request.interview_type,
+        "difficulty": request.difficulty,
+        "question": first_question,
     }
 
 
@@ -143,6 +248,8 @@ async def submit_answer(
     current_user: dict = Depends(get_current_user),
     db = Depends(get_database)
 ):
+    """Grade the current answer and generate the next adaptive question."""
+
     if not ObjectId.is_valid(request.interview_id):
         raise HTTPException(status_code=400, detail="Invalid interview_id")
 
@@ -150,46 +257,201 @@ async def submit_answer(
     if not interview:
         raise HTTPException(status_code=404, detail="Interview session not found")
 
-    questions = interview.get("questions", [])
-    if request.question_index < 0 or request.question_index >= len(questions):
-        raise HTTPException(status_code=400, detail="Invalid question index")
+    if interview.get("status") != "active":
+        raise HTTPException(status_code=400, detail="This interview session has ended")
 
-    question_text = questions[request.question_index]["text"][:800]
+    current_question = interview.get("current_question", {})
+    if not current_question:
+        raise HTTPException(status_code=400, detail="No current question to answer")
+
+    question_text = current_question["text"][:800]
+    question_topic = current_question.get("topic", "General")
     answer_text = request.user_answer[:2000]
 
-    # Grade the answer
-    prompt = f"""
-    You are an interviewer. Grade the candidate's answer.
+    # Retrieve contexts
+    job_ctx = interview.get("job_context", {})
+    candidate_ctx = interview.get("candidate_context", {})
+    interview_type = interview.get("interview_type", "technical")
+    difficulty = interview.get("difficulty", "medium")
+    role_title = job_ctx.get("title", "the role")
+    company = job_ctx.get("company", "the company")
+    location = job_ctx.get("location", "Not specified")
+    required_skills = job_ctx.get("required_skills", "")
+
+    # --- Grade the answer ---
+    is_hr = interview_type == "hr" or "hr" in question_topic.lower()
+
+    if is_hr:
+        rubric = f"""
+    CONTEXT: {role_title} at {company}, Location: {location}
+    Question Topic: {question_topic}
+    Difficulty level: {difficulty.upper()}
+    
+    SCORING RUBRIC (HR) - Grade strictly according to difficulty:
+    - EASY: Expect basic clear answers. Be generous and positive.
+    - MEDIUM: Expect standard structure (STAR method preferred), clear communication.
+    - HARD: Expect deep insight, mature conflict resolution, excellent logic, and professional composure under pressure.
+    
+    For LOCATION questions: If job is "Remote", any location is fine. If specific, evaluate proximity or relocation willingness.
+    For MOTIVATION questions: Look for company-specific reasons, not generic ones.
+    """
+    else:
+        rubric = f"""
+    CONTEXT: {role_title} at {company}
+    Required Skills: {required_skills}
+    Question Topic: {question_topic}
+    Difficulty level: {difficulty.upper()}
+
+    SCORING RUBRIC (Technical) - Grade strictly according to difficulty:
+    - EASY: Grade generously, looking for correct basic concepts or general logic.
+    - MEDIUM: Expect solid standard implementation, syntax awareness, and core details.
+    - HARD: Expect high standards, clean code, scalability details, handling of edge cases, performance trade-offs, and deep explanations.
+    
+    Grade relative to {role_title} seniority expectations with {difficulty.upper()} standards.
+    """
+
+    grade_prompt = f"""
+    You are a senior interviewer evaluating a candidate for {role_title} at {company}.
+    
+    {rubric}
     
     Question: "{question_text}"
-    Candidate Answer: "{answer_text}"
+    Candidate's Answer: "{answer_text}"
     
-    Output JSON:
+    Return STRICT JSON:
     {{
-      "rating": <int 1-10>,
-      "feedback": "<constructive feedback, pointing out missing technical keywords or logic>",
-      "sample_answer": "<ideal concise answer>"
+      "rating": <integer 1-10>,
+      "feedback": "<2-3 sentences: what was good and what could improve>",
+      "sample_answer": "<concise ideal answer for this question>"
     }}
     """
 
-    feedback = await llm_client.generate_json(prompt, system_role="You are a constructive interviewer.", max_tokens=600)
+    feedback_data = await llm_client.generate_json(
+        grade_prompt,
+        system_role="You are a fair interviewer. Be constructive and specific.",
+        max_tokens=700
+    )
 
-    rating = int(feedback.get("rating")) if isinstance(feedback.get("rating"), (int, str)) and str(feedback.get("rating")).isdigit() else 5
-    feedback_text = feedback.get("feedback") or "No feedback generated."
-    sample_answer = feedback.get("sample_answer") or ""
+    rating = _parse_rating(feedback_data.get("rating"))
+    feedback_text = feedback_data.get("feedback") or "No feedback generated."
+    sample_answer = feedback_data.get("sample_answer") or ""
 
+    # Save the answered question
     answer_entry = {
-        "question_index": request.question_index,
+        "question_index": len(interview.get("answers", [])),
         "question": question_text,
+        "question_topic": question_topic,
         "user_answer": answer_text,
         "ai_feedback": {
-            "rating": int(rating),
+            "rating": rating,
             "feedback": feedback_text,
-            "sample_answer": sample_answer
+            "sample_answer": sample_answer,
         },
-        "timestamp": datetime.now(timezone.utc)
+        "timestamp": datetime.now(timezone.utc),
     }
 
-    await db["interviews"].update_one({"_id": ObjectId(request.interview_id)}, {"$push": {"answers": answer_entry}})
+    # --- Generate the NEXT question ---
+    all_answers = interview.get("answers", []) + [answer_entry]
+    next_q_number = len(all_answers) + 1
 
-    return answer_entry["ai_feedback"]
+    next_question = await _generate_question(
+        interview_type=interview_type,
+        job_ctx=job_ctx,
+        skills_str=candidate_ctx.get("skills", ""),
+        experience_summary=candidate_ctx.get("experience_summary", ""),
+        previous_qa=all_answers,
+        question_number=next_q_number,
+        difficulty=difficulty,
+    )
+
+    # Update the session in DB
+    await db["interviews"].update_one(
+        {"_id": ObjectId(request.interview_id)},
+        {
+            "$push": {"answers": answer_entry},
+            "$set": {"current_question": next_question},
+        }
+    )
+
+    return {
+        "feedback": {
+            "rating": rating,
+            "feedback": feedback_text,
+            "sample_answer": sample_answer,
+        },
+        "next_question": next_question,
+        "questions_answered": len(all_answers),
+    }
+
+
+@router.post("/end")
+async def end_interview(
+    request: InterviewEndRequest,
+    current_user: dict = Depends(get_current_user),
+    db = Depends(get_database)
+):
+    """End the interview session and return a summary."""
+
+    if not ObjectId.is_valid(request.interview_id):
+        raise HTTPException(status_code=400, detail="Invalid interview_id")
+
+    interview = await db["interviews"].find_one({"_id": ObjectId(request.interview_id)})
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+
+    # Mark as ended
+    await db["interviews"].update_one(
+        {"_id": ObjectId(request.interview_id)},
+        {"$set": {"status": "completed", "completed_at": datetime.now(timezone.utc)}}
+    )
+
+    answers = interview.get("answers", [])
+    if not answers:
+        return {
+            "total_questions": 0,
+            "average_score": 0,
+            "scores": [],
+            "performance": "No questions answered",
+        }
+
+    # Compute summary
+    ratings = [a.get("ai_feedback", {}).get("rating", 0) for a in answers]
+    avg = sum(ratings) / len(ratings) if ratings else 0
+
+    # Group scores by topic
+    topic_scores: Dict[str, list] = {}
+    for a in answers:
+        topic = a.get("question_topic", "General")
+        r = a.get("ai_feedback", {}).get("rating", 0)
+        topic_scores.setdefault(topic, []).append(r)
+
+    topic_averages = {
+        topic: round(sum(scores) / len(scores), 1)
+        for topic, scores in topic_scores.items()
+    }
+
+    if avg >= 8:
+        performance = "⭐ Excellent"
+    elif avg >= 6:
+        performance = "👍 Good"
+    elif avg >= 4:
+        performance = "📝 Needs Work"
+    else:
+        performance = "⚠️ Keep Practicing"
+
+    per_question = []
+    for i, a in enumerate(answers):
+        per_question.append({
+            "q_num": i + 1,
+            "topic": a.get("question_topic", "General"),
+            "question": a.get("question", ""),
+            "rating": a.get("ai_feedback", {}).get("rating", 0),
+        })
+
+    return {
+        "total_questions": len(answers),
+        "average_score": round(avg, 1),
+        "performance": performance,
+        "topic_averages": topic_averages,
+        "scores": per_question,
+    }

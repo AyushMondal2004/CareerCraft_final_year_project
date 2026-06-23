@@ -57,13 +57,16 @@ async def analyze_gap(
         "created_at": datetime.now(timezone.utc)
     }
     
+    match_id_str = None
     try:
-        await db["matches"].insert_one(match_doc)
+        insert_result = await db["matches"].insert_one(match_doc)
+        match_id_str = str(insert_result.inserted_id)
     except Exception as e:
         logger.exception("Failed to save match history")
         # We don't crash the request if saving history fails, just log it.
 
     return {
+        "id": match_id_str,
         "match_score": result["score"],
         "weighted_score": result.get("weighted_score"),
         "matched_skills": result["matched"],

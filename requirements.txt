@@ -26,8 +26,10 @@ rapidfuzz==3.9.4
 sentence-transformers==3.0.1
 groq==0.9.0
 
-# --- Search (Study Materials) ---
-duckduckgo-search==6.2.6
+
+
+# --- PDF Generation ---
+fpdf2==2.8.1
 
 # --- Frontend (Streamlit) & Utilities ---
 streamlit==1.36.0

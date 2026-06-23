@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CareerCraft AI — Your AI-Powered Career Co-Pilot</title>
+  <meta name="description" content="CareerCraft AI is a next-generation career preparation platform. Optimize resumes, analyze skill gaps, generate cover letters, and practice interviews with AI." />
+  <meta name="theme-color" content="#0F0D1A" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🚀</text></svg>" />
+</head>
+<body>
+
+  <!-- ═══════════════════════════════════════════
+       NAVIGATION (Persistent across all pages)
+       ═══════════════════════════════════════════ -->
+  <nav class="nav" id="nav">
+    <div class="nav-inner">
+      <a href="#/" class="nav-brand">
+        <span class="nav-brand-icon">🚀</span>
+        CareerCraft
+      </a>
+
+      <!-- Home nav links -->
+      <div class="nav-links" id="nav-home-links">
+        <a href="#features" class="nav-link">Features</a>
+        <a href="#how-it-works" class="nav-link">How It Works</a>
+        <a href="#stats" class="nav-link">Stats</a>
+        <a class="btn btn-primary nav-cta" href="#/login" id="nav-get-started">Get Started</a>
+      </div>
+
+      <!-- App nav links (shown when on app pages) -->
+      <div class="nav-links nav-links-app" id="nav-app-links" style="display:none;">
+        <a href="#/resume" class="nav-app-link" data-route="/resume">
+          <span class="nav-app-link-icon">📄</span> Resume
+        </a>
+        <a href="#/job" class="nav-app-link" data-route="/job">
+          <span class="nav-app-link-icon">💼</span> Job
+        </a>
+        <a href="#/gap" class="nav-app-link" data-route="/gap">
+          <span class="nav-app-link-icon">📊</span> Gap
+        </a>
+        <a href="#/cover-letter" class="nav-app-link" data-route="/cover-letter">
+          <span class="nav-app-link-icon">✍️</span> Cover Letter
+        </a>
+        <a href="#/study-plan" class="nav-app-link" data-route="/study-plan">
+          <span class="nav-app-link-icon">📚</span> Study
+        </a>
+        <a href="#/interview" class="nav-app-link" data-route="/interview">
+          <span class="nav-app-link-icon">🎤</span> Interview
+        </a>
+        <a href="#/linkedin" class="nav-app-link" data-route="/linkedin">
+          <span class="nav-app-link-icon">🔗</span> LinkedIn
+        </a>
+        <a href="#/login" class="nav-app-link" data-route="/login">
+          <span class="nav-app-link-icon">👤</span> Account
+        </a>
+      </div>
+    </div>
+  </nav>
+
+  <!-- ═══════════════════════════════════════════
+       MAIN CONTENT (Router renders pages here)
+       ═══════════════════════════════════════════ -->
+  <main id="app"></main>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

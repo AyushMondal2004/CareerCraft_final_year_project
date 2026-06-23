@@ -3,9 +3,11 @@ FROM python:3.11-slim
 
 # 2. Set environment variables
 # Prevents Python from writing .pyc files
-ENV PYTHONDONTWRITEBYTECODE=1 
+ENV PYTHONDONTWRITEBYTECODE=1
 # Keeps Python from buffering stdout/stderr (so you see logs immediately)
 ENV PYTHONUNBUFFERED=1
+# Force the lightweight spaCy model — prevents stale .env from loading en_core_web_trf
+ENV SPACY_MODEL=en_core_web_sm
 
 # 3. Set the working directory inside the container
 WORKDIR /app
@@ -17,12 +19,16 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # 5. Install Python Dependencies
+RUN pip install --no-cache-dir --upgrade pip
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 6. Download the spaCy AI Model (CRITICAL STEP)
-# We bake this into the image so it doesn't fail at runtime
-RUN pip install https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.7.1/en_core_web_sm-3.7.1-py3-none-any.whl
+
+# 6. Download the spaCy model — purge any transformer model first (pulled in by sentence-transformers)
+RUN pip uninstall -y en_core_web_trf en-core-web-trf 2>/dev/null || true
+RUN pip install --no-cache-dir https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.7.1/en_core_web_sm-3.7.1-py3-none-any.whl
 
 # 7. Copy your actual application code
 COPY . .

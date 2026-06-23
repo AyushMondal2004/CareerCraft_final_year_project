@@ -6,7 +6,8 @@ import logging
 
 from app.models.job import JobCreate, JobResponse
 from app.routes.auth import get_current_user
-from app.services.nlp import extract_skills_advanced, clean_text
+from app.services.nlp import clean_text
+from app.services.matcher import extract_jd_skills_llm
 from app.db.mongo import get_database
 
 # REMOVED prefix="/job" because main.py already handles it!
@@ -22,15 +23,15 @@ async def parse_job_description(
 ):
     """
     Accepts a JobCreate model (title, company, location, description),
-    extracts required skills using NLP, saves the job doc and returns JobResponse.
+    extracts required skills using LLM (with NLP fallback), saves the job doc and returns JobResponse.
     """
     db = await get_database()
 
     # 1. Clean incoming JD text
     cleaned_desc = clean_text(job_data.description)
 
-    # 2. Extract skills using the advanced pipeline (Phase 3 Brain)
-    extracted_skills = extract_skills_advanced(cleaned_desc)
+    # 2. Extract skills using LLM-powered extraction (falls back to NLP if LLM fails)
+    extracted_skills = await extract_jd_skills_llm(cleaned_desc)
     
     # Ensure unique list of strings
     extracted_skills = sorted({s for s in (extracted_skills or []) if isinstance(s, str)})
@@ -75,6 +76,29 @@ async def parse_job_description(
     }
 
 
+@router.get("/list")
+async def list_jobs(current_user: dict = Depends(get_current_user)):
+    """Return all job descriptions created by the current user, newest first."""
+    db = await get_database()
+    cursor = db["jobs"].find(
+        {"user_id": current_user["id"]},
+        {"description": 0, "embedding": 0}  # exclude heavy fields
+    ).sort("created_at", -1)
+
+    jobs = []
+    async for doc in cursor:
+        jobs.append({
+            "id": str(doc["_id"]),
+            "title": doc.get("title", ""),
+            "company": doc.get("company", ""),
+            "location": doc.get("location", ""),
+            "required_skills": doc.get("required_skills", []),
+            "created_at": doc.get("created_at"),
+        })
+
+    return jobs
+
+
 @router.get("/{job_id}", response_model=JobResponse)
 async def get_job(job_id: str, current_user: dict = Depends(get_current_user)):
     """Fetch a specific job by ID to see its parsed skills."""
@@ -98,3 +122,23 @@ async def get_job(job_id: str, current_user: dict = Depends(get_current_user)):
         "required_skills": job.get("required_skills", []),
         "created_at": job.get("created_at"),
     }
+
+
+@router.delete("/{job_id}")
+async def delete_job(job_id: str, current_user: dict = Depends(get_current_user)):
+    """Delete a job description by ID, ensuring it belongs to the logged-in user."""
+    db = await get_database()
+    
+    if not ObjectId.is_valid(job_id):
+        raise HTTPException(status_code=400, detail="Invalid Job ID format")
+        
+    obj_id = ObjectId(job_id)
+    
+    # Check if job exists and belongs to current user
+    job = await db["jobs"].find_one({"_id": obj_id, "user_id": current_user["id"]})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found or access denied")
+        
+    # Delete the job
+    await db["jobs"].delete_one({"_id": obj_id})
+    return {"status": "success", "message": "Job deleted successfully"}

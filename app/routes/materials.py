@@ -14,6 +14,7 @@ class Resource(BaseModel):
     url: str
     type: str
     source: str
+    difficulty: str = "beginner"
 
 class SkillResources(BaseModel):
     skill: str
