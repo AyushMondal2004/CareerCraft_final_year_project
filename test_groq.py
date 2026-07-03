@@ -18,7 +18,7 @@ try:
     
     print("🤖 Sending request to Groq...")
     completion = client.chat.completions.create(
-        model="llama3-70b-8192",  # Let's test if this model works
+        model="llama-3.1-8b-instant",  # Let's test if this model works
         messages=[
             {
                 "role": "user",
